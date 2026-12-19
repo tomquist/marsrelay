@@ -39,6 +39,15 @@ SETTERS = {
     ),
 }
 
+# How codegen registers a sensor or binary sensor: ESPHome 2026.12 replaced
+# App.register_<entity>(var) with Application::configure_<entity>(var, ...).
+REGISTRATION_PREFIXES = (
+    "App.register_sensor(",
+    "App.register_binary_sensor(",
+    "esphome::Application::configure_sensor(",
+    "esphome::Application::configure_binary_sensor(",
+)
+
 
 def test_diagnostic_entities_are_wired_up(generate_main):
     main_cpp = generate_main(str(FIXTURE))
@@ -64,7 +73,7 @@ def test_entities_are_diagnostic_by_default(generate_main):
     registrations = [
         line
         for line in main_cpp.splitlines()
-        if line.startswith(("App.register_sensor(", "App.register_binary_sensor("))
+        if line.startswith(REGISTRATION_PREFIXES)
     ]
     assert len(registrations) == sum(len(s) for s in SETTERS.values())
     for line in registrations:
