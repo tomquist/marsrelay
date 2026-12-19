@@ -217,7 +217,9 @@ async def to_code(config):
         )
     )
 
-    esp32.add_idf_component(name="espressif/mosquitto", ref="2.0.20")
+    # 2.0.20~4 is the first revision that drops its REQUIRES newlib, which
+    # ESP-IDF 6.1 (ESPHome 2026.12) renamed to esp_libc and fails to resolve.
+    esp32.add_idf_component(name="espressif/mosquitto", ref="2.0.20~10")
     if config[CONF_TLS]:
         _request_tls_server()
 
