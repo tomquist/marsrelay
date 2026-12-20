@@ -8,7 +8,7 @@ from esphome import automation
 from esphome.components import esp32
 from esphome.const import CONF_ID, CONF_PORT, CONF_TIMEOUT, CONF_TRIGGER_ID
 
-AUTO_LOAD = ["marsrelay_ap"]
+AUTO_LOAD = ["marsrelay_ap", "marsrelay_tls"]
 CODEOWNERS = ["@marsrelay"]
 DEPENDENCIES = ["esp32"]
 

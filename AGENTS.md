@@ -51,3 +51,13 @@ devices on the AP should auto-load it too.
 component in its place. Marsrelay used to ship a fork there, and ESPHome's
 cached copy of this repo keeps that fork's `__pycache__` after an update, which
 ESPHome would otherwise load as a broken `wifi` component. Don't delete it.
+
+## TLS memory
+
+Every TLS connection holds ~21 KiB of mbedTLS record buffers, which ESP-IDF
+takes from internal RAM by default; a few held connections were enough to fail
+every new handshake (#87). `components/marsrelay_tls`, auto-loaded by the
+components that serve TLS (`mosquitto_broker`, `marstack`), switches mbedTLS to
+`CONFIG_MBEDTLS_CUSTOM_MEM_ALLOC` with an allocator that prefers PSRAM for those
+buffers and falls back to internal RAM. A new component that serves TLS should
+auto-load it too.

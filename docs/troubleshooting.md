@@ -19,7 +19,7 @@ ESPHome can't find a Marsrelay component the YAML uses, e.g. `Platform not found
       refresh: always
   ```
 
-- **`components:` list under the source:** the list has to name every Marsrelay component the config needs, including ones they load themselves. If the error names `marsrelay_ap`, add it to the list, or remove the list to load all of them, as the shipped YAML does.
+- **`components:` list under the source:** the list has to name every Marsrelay component the config needs, including ones they load themselves. If the error names `marsrelay_ap` or `marsrelay_tls`, add it to the list, or remove the list to load all of them, as the shipped YAML does.
 
 ## The battery doesn't react to commands (e.g. cd=1)
 
@@ -82,7 +82,9 @@ If it still happens:
 
 1. **Is the TLS listener configured?** The `marstack:` block needs an `https:` section — configs created before it existed don't have one. Check for `Serving the Marstek cloud over TLS on port 443` in the log at boot.
 2. **Are uploads arriving and being answered?** Look for `POST /data-upload/v1/venus/<id>` in the log, or watch `<mqtt_topic_prefix>/venus/<deviceId>/telemetry`. Once the backlog has drained, uploads settle to roughly one per 300 s. A rigid one-per-60-s rhythm means the buffer is still above three records and the firmware is throttling itself — that clears on its own, but it can take the better part of an hour.
-3. **Does the handshake fail?** `TLS handshake with ... failed` means the battery and ESP-IDF's mbedTLS could not agree on a TLS version or cipher suite. ESP-IDF no longer implements TLS 1.0 or 1.1, so Marsrelay offers 1.2. Please open an issue with that log line.
+3. **Does the handshake fail?** `TLS handshake with ... failed` means one of two things:
+   - Preceded by `mbedtls_ssl_setup returned -0x008D` (or `-0x7F00`) and `ESP_ERR_MBEDTLS_SSL_SETUP_FAILED`, the ESP32 ran out of RAM for the connection: each TLS connection needs about 21 KB. Update to the latest `main`, which puts those buffers in PSRAM ([#87](https://github.com/tomquist/marsrelay/issues/87)), and check that `psram` is enabled with the right `mode` for your board. The failure line also logs the free internal heap; on a board without PSRAM, lowering the broker's `max_clients` and the `https:` `max_connections` leaves more of it.
+   - Otherwise, the battery and ESP-IDF's mbedTLS could not agree on a TLS version or cipher suite. ESP-IDF no longer implements TLS 1.0 or 1.1, so Marsrelay offers 1.2. Please open an issue with that log line.
 4. **Keep Marsrelay up.** A record is buffered every five minutes and only removed when an upload is answered, so an ESP32 that reboots repeatedly can let the backlog build back over the threshold.
 
 Note that this does not remove *every* interruption. Since v150 each upload runs over TLS, and the key exchange stops the battery serving Modbus for about four seconds — roughly twelve times an hour, one per upload, with the real cloud too. It keeps answering ping throughout, which is how you tell the two apart. Raise your Modbus client's response timeout above ~8 seconds.
