@@ -123,3 +123,66 @@ def test_psram_threshold_is_exact(tmp_path):
     output = subprocess.run([binary], check=True, capture_output=True, text=True).stdout
     # Total bytes: 2048 2049 4095 4096 4095 4096 4094 4096 0 0 overflow
     assert output == "iiiPiPiPiiP"
+
+
+ALERT_STUBS = {
+    "esp_tls.h": """
+#pragma once
+struct esp_tls_t { int alert; };
+inline void *esp_tls_get_ssl_context(esp_tls_t *tls) { return tls; }
+""",
+    "mbedtls/ssl.h": """
+#pragma once
+#include "esp_tls.h"
+#define MBEDTLS_VERSION_NUMBER STUB_VERSION
+#define MBEDTLS_SSL_ALERT_MSG_UNEXPECTED_MESSAGE 10
+#define MBEDTLS_SSL_ALERT_MSG_BAD_RECORD_MAC 20
+#define MBEDTLS_SSL_ALERT_MSG_HANDSHAKE_FAILURE 40
+#define MBEDTLS_SSL_ALERT_MSG_BAD_CERT 42
+#define MBEDTLS_SSL_ALERT_MSG_UNSUPPORTED_CERT 43
+#define MBEDTLS_SSL_ALERT_MSG_CERT_EXPIRED 45
+#define MBEDTLS_SSL_ALERT_MSG_CERT_UNKNOWN 46
+#define MBEDTLS_SSL_ALERT_MSG_ILLEGAL_PARAMETER 47
+#define MBEDTLS_SSL_ALERT_MSG_UNKNOWN_CA 48
+#define MBEDTLS_SSL_ALERT_MSG_DECODE_ERROR 50
+#define MBEDTLS_SSL_ALERT_MSG_DECRYPT_ERROR 51
+#define MBEDTLS_SSL_ALERT_MSG_PROTOCOL_VERSION 70
+#define MBEDTLS_SSL_ALERT_MSG_INTERNAL_ERROR 80
+#if MBEDTLS_VERSION_NUMBER >= 0x04010000
+using mbedtls_ssl_context = esp_tls_t;
+inline int mbedtls_ssl_get_fatal_alert(const mbedtls_ssl_context *ssl) { return ssl->alert; }
+#endif
+""",
+    "main.cpp": """
+#include "handshake_alert.h"
+int main() {
+  for (int alert : {48, 255, -0x7100}) {
+    esp_tls_t tls{alert};
+    printf("[%s]\\n", esphome::marsrelay_tls::handshake_alert(&tls).c_str());
+  }
+}
+""",
+}
+
+
+@pytest.mark.parametrize(
+    "version, expected",
+    [
+        ("0x04010100", "[ with alert 48 (unknown CA)]\n[ with alert 255 (see the TLS alert registry)]\n[]\n"),
+        # The mbedTLS 3 of ESPHome 2026.11 cannot tell.
+        ("0x03060700", "[]\n[]\n[]\n"),
+    ],
+)
+def test_handshake_alert_text(tmp_path, version, expected):
+    for name, content in ALERT_STUBS.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    binary = tmp_path / "alert"
+    subprocess.run(
+        ["g++", "-std=c++17", f"-DSTUB_VERSION={version}", f"-I{tmp_path}", f"-I{SOURCE.parent}"]
+        + [str(tmp_path / "main.cpp"), "-o", str(binary)],
+        check=True,
+    )
+    output = subprocess.run([binary], check=True, capture_output=True, text=True).stdout
+    assert output == expected

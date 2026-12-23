@@ -19,6 +19,7 @@
 #include <cstring>
 #ifdef USE_MOSQUITTO_BROKER_TLS
 #include <lwip/sockets.h>
+#include "esphome/components/marsrelay_tls/handshake_alert.h"
 #endif
 
 namespace esphome {
@@ -765,8 +766,8 @@ int __wrap_esp_tls_server_session_create(esp_tls_cfg_server_t *cfg, int sockfd, 
   if (ret == ESP_ERR_ESP_TLS_SERVER_HANDSHAKE_TIMEOUT) {
     ESP_LOGW(esphome::mosquitto_broker::TAG, "TLS handshake timed out, closing the connection");
   } else {
-    ESP_LOGW(esphome::mosquitto_broker::TAG, "TLS handshake failed (-0x%04X), closing the connection",
-             ret < 0 ? -ret : ret);
+    ESP_LOGW(esphome::mosquitto_broker::TAG, "TLS handshake failed (-0x%04X)%s, closing the connection",
+             ret < 0 ? -ret : ret, esphome::marsrelay_tls::handshake_alert(tls).c_str());
   }
   handshake_failed = true;
   return 0;
