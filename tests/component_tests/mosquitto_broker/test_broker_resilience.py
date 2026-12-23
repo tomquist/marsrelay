@@ -76,3 +76,9 @@ def test_loop_never_waits_for_the_publish_client(function):
     assert "esp_mqtt_client_" not in body
     for blocking in ("publish_local_(", "teardown_publish_client_(", "start_publish_client_("):
         assert blocking not in body
+
+
+def test_publish_task_creation_is_retried():
+    # Without the task no command reaches the battery until the next reboot.
+    assert "this->start_publish_task_();" in _body("loop")
+    assert "start_publish_task_" not in _body("setup")

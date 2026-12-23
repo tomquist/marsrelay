@@ -174,6 +174,8 @@ class MosquittoBroker : public Component {
   void resend_self_poll_();
 
   // Everything below up to publish_diagnostics_() runs on the publish task.
+  /// Creates the publish task; loop() retries when there was no memory for it.
+  void start_publish_task_();
   static void publish_task_(void *param);
   void publish_task_loop_();
   void maintain_publish_client_();
@@ -218,6 +220,7 @@ class MosquittoBroker : public Component {
   };
   QueueHandle_t publish_queue_{nullptr};
   TaskHandle_t publish_task_handle_{nullptr};
+  uint32_t publish_task_attempt_{0};
   esp_mqtt_client_handle_t esp_mqtt_client_{nullptr};
   uint32_t connect_begin_{0};
   /// Set by loop() when the broker the client was connected to is gone.

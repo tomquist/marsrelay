@@ -38,6 +38,8 @@ static const UBaseType_t PUBLISH_QUEUE_LENGTH = 16;
 static const uint32_t PUBLISH_TASK_STACK_BYTES = 6144;
 /// How often the publish task looks at its client while there is nothing to send.
 static const uint32_t PUBLISH_TASK_POLL_MS = 250;
+/// How long to wait for memory when the publish task could not be created.
+static const uint32_t PUBLISH_TASK_RETRY_MS = 5000;
 static MosquittoBroker *global_broker = nullptr;
 /// The task running mosq_broker_run(), for the TLS handshake wrapper below.
 static std::atomic<TaskHandle_t> broker_task{nullptr};
@@ -200,14 +202,6 @@ void MosquittoBroker::setup() {
 
   global_broker = this;
   this->broker_start_at_ = esphome::millis();
-
-  this->publish_queue_ = xQueueCreate(PUBLISH_QUEUE_LENGTH, sizeof(PublishItem *));
-  if (this->publish_queue_ == nullptr ||
-      xTaskCreate(&MosquittoBroker::publish_task_, "mosq_publish", PUBLISH_TASK_STACK_BYTES, this, 5,
-                  &this->publish_task_handle_) != pdPASS) {
-    ESP_LOGE(TAG, "Failed to start the publish task; commands will not reach the battery");
-    this->publish_task_handle_ = nullptr;
-  }
 }
 
 void MosquittoBroker::loop() {
@@ -262,6 +256,12 @@ void MosquittoBroker::loop() {
       }
     }
     this->broker_started_ = true;
+  }
+
+  if (this->broker_started_ && this->publish_task_handle_ == nullptr &&
+      (this->publish_task_attempt_ == 0 || now - this->publish_task_attempt_ > PUBLISH_TASK_RETRY_MS)) {
+    this->publish_task_attempt_ = now;
+    this->start_publish_task_();
   }
 
   if (this->broker_started_ && this->is_publish_client_connected()) {
@@ -589,6 +589,18 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
       break;
     default:
       break;
+  }
+}
+
+void MosquittoBroker::start_publish_task_() {
+  if (this->publish_queue_ == nullptr) {
+    this->publish_queue_ = xQueueCreate(PUBLISH_QUEUE_LENGTH, sizeof(PublishItem *));
+  }
+  if (this->publish_queue_ == nullptr ||
+      xTaskCreate(&MosquittoBroker::publish_task_, "mosq_publish", PUBLISH_TASK_STACK_BYTES, this, 5,
+                  &this->publish_task_handle_) != pdPASS) {
+    this->publish_task_handle_ = nullptr;
+    ESP_LOGE(TAG, "Failed to start the publish task, will retry; no commands reach the battery until then");
   }
 }
 

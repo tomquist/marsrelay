@@ -32,7 +32,8 @@ constexpr uint32_t PSRAM_CAPS = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
 // Either heap falls back to the other, so a board without PSRAM gets internal
 // RAM as before, and a full internal heap can still borrow from PSRAM.
 void *tls_calloc(size_t n, size_t size) {
-  if (size != 0 && n >= PSRAM_MIN_BYTES / size) {
+  // n * size >= PSRAM_MIN_BYTES, without the overflow.
+  if (size != 0 && n > (PSRAM_MIN_BYTES - 1) / size) {
     return heap_caps_calloc_prefer(n, size, 2, PSRAM_CAPS, INTERNAL_CAPS);
   }
   return heap_caps_calloc_prefer(n, size, 2, INTERNAL_CAPS, PSRAM_CAPS);
