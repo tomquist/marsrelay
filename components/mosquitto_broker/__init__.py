@@ -222,6 +222,17 @@ async def to_code(config):
     esp32.add_idf_component(name="espressif/mosquitto", ref="2.0.20~10")
     if config[CONF_TLS]:
         _request_tls_server()
+        # espressif/mosquitto leaks the session, socket and slot of every failed
+        # TLS handshake; the wrappers in mosquitto_broker.cpp have them released.
+        # --undefined keeps them, as for marstack's httpd_start().
+        cg.add_define("USE_MOSQUITTO_BROKER_TLS")
+        for function in (
+            "esp_tls_server_session_create",
+            "net__socket_accept",
+            "net__socket_get_address",
+        ):
+            cg.add_build_flag(f"-Wl,--wrap={function}")
+            cg.add_build_flag(f"-Wl,--undefined=__wrap_{function}")
 
     for conf in config.get(CONF_ON_MESSAGE, []):
         trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)

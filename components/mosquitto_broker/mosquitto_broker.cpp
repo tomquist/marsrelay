@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace esphome {
@@ -26,7 +27,16 @@ static const char *const PUBLISH_CLIENT_ID = "marsrelay-publish";
 /// How long to wait before handing the battery its own poll back. A cloud
 /// broker's round trip; the battery ignores anything that arrives sooner.
 static const uint32_t SELF_POLL_RESEND_DELAY_MS = 1000;
+/// Commands waiting for the publish task. They come one or two at a time, so
+/// this only fills up while the task waits for the client.
+static const UBaseType_t PUBLISH_QUEUE_LENGTH = 16;
+/// esp_mqtt_client_publish() encrypts and sends on the calling task.
+static const uint32_t PUBLISH_TASK_STACK_BYTES = 6144;
+/// How often the publish task looks at its client while there is nothing to send.
+static const uint32_t PUBLISH_TASK_POLL_MS = 250;
 static MosquittoBroker *global_broker = nullptr;
+/// The task running mosq_broker_run(), for the TLS handshake wrapper below.
+static std::atomic<TaskHandle_t> broker_task{nullptr};
 
 // Embedded self-signed certificate and key for TLS
 // CN=mosquitto-broker, valid from 2026-01-21 to 2032-01-20
@@ -186,6 +196,14 @@ void MosquittoBroker::setup() {
 
   global_broker = this;
   this->broker_start_at_ = esphome::millis();
+
+  this->publish_queue_ = xQueueCreate(PUBLISH_QUEUE_LENGTH, sizeof(PublishItem *));
+  if (this->publish_queue_ == nullptr ||
+      xTaskCreate(&MosquittoBroker::publish_task_, "mosq_publish", PUBLISH_TASK_STACK_BYTES, this, 5,
+                  &this->publish_task_handle_) != pdPASS) {
+    ESP_LOGE(TAG, "Failed to start the publish task; commands will not reach the battery");
+    this->publish_task_handle_ = nullptr;
+  }
 }
 
 void MosquittoBroker::loop() {
@@ -217,8 +235,8 @@ void MosquittoBroker::loop() {
     this->broker_started_ = false;
     this->broker_restarts_++;
     // The publish client is holding a connection to a broker that no longer
-    // exists; drop it so it is rebuilt against the new one.
-    this->teardown_publish_client_();
+    // exists; have it dropped so it is rebuilt against the new one.
+    this->publish_client_reset_.store(true);
     this->broker_start_delay_ = std::min<uint32_t>(this->broker_start_delay_ * 2, 60000);
     this->broker_start_at_ = esphome::millis();
     ESP_LOGE(TAG, "Broker task exited on its own; restarting it in %u ms (restart #%u)",
@@ -240,31 +258,12 @@ void MosquittoBroker::loop() {
       }
     }
     this->broker_started_ = true;
-    // Wait a bit longer for broker to be ready before connecting publish client
-    this->connect_begin_ = esphome::millis() + 2000;  // Delay initial connection by 2 seconds
   }
-  
-  // Check connection status and reconnect if needed
-  // Use longer retry interval to prevent socket exhaustion
-  if (this->broker_started_) {
-    if (this->publish_state_ == mqtt::MQTT_CLIENT_CONNECTED) {
-      // The broker is up far enough to accept a client, so the next restart --
-      // if there ever is one -- starts from the short delay again.
-      this->broker_start_delay_ = 1000;
-    }
-    if (this->esp_mqtt_client_ == nullptr && esphome::millis() >= this->connect_begin_) {
-      // Initial connection attempt or retry after delay
-      this->ensure_publish_client_();
-    } else if (this->esp_mqtt_client_ != nullptr && this->publish_state_ != mqtt::MQTT_CLIENT_CONNECTED) {
-      uint32_t retry_interval = 30000;  // 30 seconds between retries
-      if (esphome::millis() - this->connect_begin_ > retry_interval) {
-        ESP_LOGW(TAG, "Publish client not connected after %lu ms, reconnecting...", 
-                 esphome::millis() - this->connect_begin_);
-        // Clean up failed connection before retrying
-        this->teardown_publish_client_();
-        this->connect_begin_ = esphome::millis();  // Reset retry timer
-      }
-    }
+
+  if (this->broker_started_ && this->is_publish_client_connected()) {
+    // The broker is up far enough to accept a client, so the next restart --
+    // if there ever is one -- starts from the short delay again.
+    this->broker_start_delay_ = 1000;
   }
 }
 
@@ -324,10 +323,7 @@ void MosquittoBroker::publish_message(const std::string &topic, const std::strin
     this->publish_errors_.fetch_add(1);
     return;
   }
-  if (this->publish_state_ != mqtt::MQTT_CLIENT_CONNECTED || this->esp_mqtt_client_ == nullptr) {
-    this->ensure_publish_client_();
-  }
-  if (this->publish_state_ != mqtt::MQTT_CLIENT_CONNECTED || this->esp_mqtt_client_ == nullptr) {
+  if (!this->is_publish_client_connected()) {
     ESP_LOGW(TAG, "Publish client not connected, skipping publish");
     this->publish_errors_.fetch_add(1);
     return;
@@ -338,7 +334,19 @@ void MosquittoBroker::publish_message(const std::string &topic, const std::strin
     ESP_LOGV(TAG, "Translated external topic '%s' to device topic '%s'", topic.c_str(), translated.c_str());
   }
 
-  this->publish_local_(translated, payload);
+  this->enqueue_publish_(translated, payload);
+}
+
+void MosquittoBroker::enqueue_publish_(const std::string &topic, const std::string &payload) {
+  if (this->publish_task_handle_ != nullptr) {
+    auto *item = new PublishItem{topic, payload};
+    if (xQueueSend(this->publish_queue_, &item, 0) == pdTRUE) {
+      return;
+    }
+    delete item;
+  }
+  ESP_LOGW(TAG, "Publish queue full or not running, dropping message for %s", topic.c_str());
+  this->publish_errors_.fetch_add(1);
 }
 
 void MosquittoBroker::publish_local_(const std::string &topic, const std::string &payload) {
@@ -370,7 +378,7 @@ void MosquittoBroker::resend_self_poll_() {
   }
   // Already a device-side topic: no id translation.
   ESP_LOGD(TAG, "Resending the battery's poll on '%s'", topic.c_str());
-  this->publish_local_(topic, payload);
+  this->enqueue_publish_(topic, payload);
 }
 
 namespace {
@@ -491,7 +499,9 @@ void MosquittoBroker::broker_task_(void *param) {
     vTaskDelete(nullptr);
     return;
   }
+  broker_task = xTaskGetCurrentTaskHandle();
   mosq_broker_run(&self->broker_config_);
+  broker_task = nullptr;
   // Only reached when the broker gave up. Clear the handle and say so, so
   // loop() can create a new task rather than trusting a dead one.
   self->broker_task_handle_ = nullptr;
@@ -578,6 +588,50 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
   }
 }
 
+void MosquittoBroker::publish_task_(void *param) { static_cast<MosquittoBroker *>(param)->publish_task_loop_(); }
+
+void MosquittoBroker::publish_task_loop_() {
+  while (true) {
+    PublishItem *item = nullptr;
+    if (xQueueReceive(this->publish_queue_, &item, pdMS_TO_TICKS(PUBLISH_TASK_POLL_MS)) == pdTRUE) {
+      this->publish_local_(item->topic, item->payload);
+      delete item;
+    }
+    this->maintain_publish_client_();
+  }
+}
+
+void MosquittoBroker::maintain_publish_client_() {
+  if (this->publish_client_reset_.exchange(false)) {
+    this->teardown_publish_client_();
+  }
+  if (!this->broker_started_) {
+    // Give the broker two seconds to come up once it is started.
+    this->connect_begin_ = esphome::millis() + 2000;
+    return;
+  }
+  if (this->esp_mqtt_client_ == nullptr) {
+    if ((int32_t) (esphome::millis() - this->connect_begin_) >= 0) {
+      this->start_publish_client_();
+    }
+    return;
+  }
+  if (this->is_publish_client_connected()) {
+    // The retry interval below counts from when the connection was last up.
+    this->connect_begin_ = esphome::millis();
+    return;
+  }
+  // The client reconnects by itself; rebuild it when that gets nowhere. A
+  // longer interval keeps this from exhausting the sockets.
+  const uint32_t retry_interval = 30000;
+  const uint32_t waited = esphome::millis() - this->connect_begin_;
+  if (waited > retry_interval) {
+    ESP_LOGW(TAG, "Publish client not connected after %u ms, reconnecting...", (unsigned) waited);
+    this->teardown_publish_client_();
+    this->connect_begin_ = esphome::millis();
+  }
+}
+
 void MosquittoBroker::teardown_publish_client_() {
   if (this->esp_mqtt_client_ != nullptr) {
     esp_mqtt_client_stop(this->esp_mqtt_client_);
@@ -587,17 +641,7 @@ void MosquittoBroker::teardown_publish_client_() {
   this->publish_state_ = mqtt::MQTT_CLIENT_DISCONNECTED;
 }
 
-void MosquittoBroker::ensure_publish_client_() {
-  if (!this->broker_started_) {
-    return;
-  }
-  if (this->publish_state_ == mqtt::MQTT_CLIENT_CONNECTING) {
-    return;
-  }
-  
-  // Disconnect existing client if any
-  this->teardown_publish_client_();
-  
+void MosquittoBroker::start_publish_client_() {
   // Configure ESP-IDF MQTT client for TLS
   esp_mqtt_client_config_t mqtt_cfg = {};
   mqtt_cfg.broker.address.hostname = "127.0.0.1";
@@ -630,22 +674,87 @@ void MosquittoBroker::ensure_publish_client_() {
   this->esp_mqtt_client_ = esp_mqtt_client_init(&mqtt_cfg);
   if (this->esp_mqtt_client_ == nullptr) {
     ESP_LOGE(TAG, "Failed to initialize MQTT client");
+    this->connect_begin_ = esphome::millis() + 1000;
     return;
   }
   
+  // Before the start, so that it cannot overwrite the client's own CONNECTED.
+  this->publish_state_ = mqtt::MQTT_CLIENT_CONNECTING;
   esp_mqtt_client_register_event(this->esp_mqtt_client_, static_cast<esp_mqtt_event_id_t>(ESP_EVENT_ANY_ID), mqtt_event_handler, this);
   esp_err_t err = esp_mqtt_client_start(this->esp_mqtt_client_);
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "Failed to start MQTT client: %d", err);
+    this->publish_state_ = mqtt::MQTT_CLIENT_DISCONNECTED;
     esp_mqtt_client_destroy(this->esp_mqtt_client_);
     this->esp_mqtt_client_ = nullptr;
+    this->connect_begin_ = esphome::millis() + 1000;
     return;
   }
-  
-  this->publish_state_ = mqtt::MQTT_CLIENT_CONNECTING;
+
   this->connect_begin_ = esphome::millis();
   ESP_LOGI(TAG, "Connecting publish client to broker on port %u", this->port_);
 }
 
 }  // namespace mosquitto_broker
 }  // namespace esphome
+
+#ifdef USE_MOSQUITTO_BROKER_TLS
+// When a client's TLS handshake fails, espressif/mosquitto's
+// net__socket_accept() just returns: it keeps the TLS session (~21 KiB of
+// buffers), the open socket and the slot it had assigned, forever. A few
+// failures use up the heap, and the client is left waiting on a connection
+// nobody serves.
+//
+// The slot table is private to that file, but closing an accepted connection
+// releases all three. So report the failed handshake as a success, which has
+// net__socket_accept() set up a client for it, and close that client before
+// the broker gets to see it.
+//
+// It leaks the same way when the client has reset the connection by then, after
+// a failed handshake or a good one: without a peer address there is no client
+// to set up. Make one up, and the broker finds the connection dead as usual.
+//
+// Remove this once a release of espressif/mosquitto cleans up by itself.
+struct mosquitto;
+struct mosquitto__listener_sock;
+/// Only touched by the broker task.
+static bool handshake_failed = false;
+
+// NOLINTBEGIN(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,readability-identifier-naming)
+extern "C" {
+void context__cleanup(struct mosquitto *context, bool force_free);
+
+int __real_esp_tls_server_session_create(esp_tls_cfg_server_t *cfg, int sockfd, esp_tls_t *tls);
+int __wrap_esp_tls_server_session_create(esp_tls_cfg_server_t *cfg, int sockfd, esp_tls_t *tls) {
+  const int ret = __real_esp_tls_server_session_create(cfg, sockfd, tls);
+  // Every other TLS server (marstack's) handles a failure itself.
+  if (ret == 0 || xTaskGetCurrentTaskHandle() != esphome::mosquitto_broker::broker_task.load()) {
+    return ret;
+  }
+  ESP_LOGW(esphome::mosquitto_broker::TAG, "TLS handshake failed (-0x%04X), closing the connection",
+           ret < 0 ? -ret : ret);
+  handshake_failed = true;
+  return 0;
+}
+
+struct mosquitto *__real_net__socket_accept(struct mosquitto__listener_sock *listensock);
+struct mosquitto *__wrap_net__socket_accept(struct mosquitto__listener_sock *listensock) {
+  handshake_failed = false;
+  struct mosquitto *context = __real_net__socket_accept(listensock);
+  if (handshake_failed && context != nullptr) {
+    context__cleanup(context, true);
+    return nullptr;
+  }
+  return context;
+}
+
+int __real_net__socket_get_address(int sock, char *buf, size_t len, uint16_t *remote_port);
+int __wrap_net__socket_get_address(int sock, char *buf, size_t len, uint16_t *remote_port) {
+  if (__real_net__socket_get_address(sock, buf, len, remote_port) != 0) {
+    snprintf(buf, len, "unknown");
+  }
+  return 0;
+}
+}
+// NOLINTEND(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,readability-identifier-naming)
+#endif
