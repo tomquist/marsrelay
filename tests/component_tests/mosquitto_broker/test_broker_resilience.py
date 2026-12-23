@@ -47,6 +47,15 @@ def test_plain_broker_is_not_wrapped(generate_main, tmp_path):
     assert not any("--wrap=net__socket" in flag for flag in CORE.build_flags)
 
 
+def test_silent_client_cannot_hold_up_the_handshake():
+    # ESP-TLS only checks its handshake timeout when a read returns, which on
+    # the broker's blocking socket takes a receive timeout.
+    source = SOURCE.read_text()
+    wrapper = source[source.index("int __wrap_esp_tls_server_session_create(") :]
+    before, _, _ = wrapper.partition("const int ret = __real_esp_tls_server_session_create(")
+    assert "SO_RCVTIMEO" in before
+
+
 def _body(function: str) -> str:
     source = SOURCE.read_text()
     match = re.search(

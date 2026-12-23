@@ -13,9 +13,13 @@
 #endif
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#ifdef USE_MOSQUITTO_BROKER_TLS
+#include <lwip/sockets.h>
+#endif
 
 namespace esphome {
 namespace mosquitto_broker {
@@ -714,11 +718,18 @@ void MosquittoBroker::start_publish_client_() {
 // a failed handshake or a good one: without a peer address there is no client
 // to set up. Make one up, and the broker finds the connection dead as usual.
 //
-// Remove this once a release of espressif/mosquitto cleans up by itself.
+// Remove this once a release of espressif/mosquitto cleans up by itself, except
+// for the receive timeout, which it needs either way.
 struct mosquitto;
 struct mosquitto__listener_sock;
 /// Only touched by the broker task.
 static bool handshake_failed = false;
+
+/// The broker shakes hands with one client at a time, on a blocking socket, so
+/// a client that goes silent halfway holds up all the others. ESP-TLS gives up
+/// after 10 s, but only looks at the clock when a read returns: make it return.
+/// No effect afterwards, as the broker then makes the socket non-blocking.
+static const int HANDSHAKE_RECEIVE_TIMEOUT_S = 1;
 
 // NOLINTBEGIN(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,readability-identifier-naming)
 extern "C" {
@@ -726,13 +737,25 @@ void context__cleanup(struct mosquitto *context, bool force_free);
 
 int __real_esp_tls_server_session_create(esp_tls_cfg_server_t *cfg, int sockfd, esp_tls_t *tls);
 int __wrap_esp_tls_server_session_create(esp_tls_cfg_server_t *cfg, int sockfd, esp_tls_t *tls) {
-  const int ret = __real_esp_tls_server_session_create(cfg, sockfd, tls);
-  // Every other TLS server (marstack's) handles a failure itself.
-  if (ret == 0 || xTaskGetCurrentTaskHandle() != esphome::mosquitto_broker::broker_task.load()) {
-    return ret;
+  // Every other TLS server (marstack's) handles these things itself.
+  if (xTaskGetCurrentTaskHandle() != esphome::mosquitto_broker::broker_task.load()) {
+    return __real_esp_tls_server_session_create(cfg, sockfd, tls);
   }
-  ESP_LOGW(esphome::mosquitto_broker::TAG, "TLS handshake failed (-0x%04X), closing the connection",
-           ret < 0 ? -ret : ret);
+  struct timeval timeout = {};
+  timeout.tv_sec = HANDSHAKE_RECEIVE_TIMEOUT_S;
+  if (setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0) {
+    ESP_LOGW(esphome::mosquitto_broker::TAG, "Failed to set the TLS handshake timeout: errno %d", errno);
+  }
+  const int ret = __real_esp_tls_server_session_create(cfg, sockfd, tls);
+  if (ret == 0) {
+    return 0;
+  }
+  if (ret == ESP_ERR_ESP_TLS_SERVER_HANDSHAKE_TIMEOUT) {
+    ESP_LOGW(esphome::mosquitto_broker::TAG, "TLS handshake timed out, closing the connection");
+  } else {
+    ESP_LOGW(esphome::mosquitto_broker::TAG, "TLS handshake failed (-0x%04X), closing the connection",
+             ret < 0 ? -ret : ret);
+  }
   handshake_failed = true;
   return 0;
 }
