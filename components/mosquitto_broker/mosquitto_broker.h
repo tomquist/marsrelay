@@ -27,6 +27,7 @@ extern "C" {
 }
 
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
 
 namespace esphome {
@@ -108,6 +109,7 @@ class MosquittoBroker : public Component {
   void set_tls(bool tls) { tls_enabled_ = tls; }
   void set_tls_skip_verification(bool skip) { tls_skip_verification_ = skip; }
 
+  /// Queues a command for the battery. Never blocks: the publish task sends it.
   void publish_message(const std::string &topic, const std::string &payload);
   void add_message_trigger(MosquittoMessageTrigger *trigger) { this->message_triggers_.push_back(trigger); }
   void add_liveness_trigger(DeviceLivenessTrigger *trigger) { this->liveness_triggers_.push_back(trigger); }
@@ -122,7 +124,7 @@ class MosquittoBroker : public Component {
   /// connected. It can only connect once the broker itself is up, so a false
   /// here with a running broker means the broker is not accepting clients.
   bool is_publish_client_connected() const {
-    return this->esp_mqtt_client_ != nullptr && this->publish_state_ == mqtt::MQTT_CLIENT_CONNECTED;
+    return this->publish_state_.load() == mqtt::MQTT_CLIENT_CONNECTED;
   }
   /// Messages the battery published on a `.../device/...` topic, i.e. the data
   /// the whole relay exists to move.
@@ -168,10 +170,19 @@ class MosquittoBroker : public Component {
   static void on_broker_message_callback(char *client, char *topic, char *data, int len, int qos, int retain);
 
   void handle_message_(const char *client, char *topic, char *data, int len);
-  void publish_local_(const std::string &topic, const std::string &payload);
+  void enqueue_publish_(const std::string &topic, const std::string &payload);
   void resend_self_poll_();
-  void ensure_publish_client_();
+
+  // Everything below up to publish_diagnostics_() runs on the publish task.
+  /// Creates the publish task; loop() retries when there was no memory for it.
+  void start_publish_task_();
+  static void publish_task_(void *param);
+  void publish_task_loop_();
+  void maintain_publish_client_();
+  void publish_local_(const std::string &topic, const std::string &payload);
+  void start_publish_client_();
   void teardown_publish_client_();
+
   void publish_diagnostics_();
   std::string translate_external_to_device_(const std::string &topic) const;
   std::string translate_device_to_external_(const std::string &topic) const;
@@ -181,7 +192,7 @@ class MosquittoBroker : public Component {
   TaskHandle_t broker_task_handle_{nullptr};
   struct mosq_broker_config broker_config_{};
   esp_tls_cfg_server_t tls_cfg_{};
-  bool broker_started_{false};
+  std::atomic<bool> broker_started_{false};
   bool tls_enabled_{false};
   bool tls_skip_verification_{false};
   uint32_t broker_start_at_{0};
@@ -195,9 +206,25 @@ class MosquittoBroker : public Component {
 #ifdef USE_BINARY_SENSOR
   uint32_t device_active_timeout_ms_{900000};
 #endif
-  mqtt::MQTTClientState publish_state_{mqtt::MQTT_CLIENT_DISCONNECTED};
-  uint32_t connect_begin_{0};
+  // Set by the MQTT client's own task and the publish task, read from the loop.
+  std::atomic<mqtt::MQTTClientState> publish_state_{mqtt::MQTT_CLIENT_DISCONNECTED};
+
+  // The internal client on the local broker belongs to the publish task alone.
+  // esp-mqtt holds the client's lock for as long as a connect takes (10 s for
+  // the TLS handshake, 10 s more for the MQTT one), and publishing, stopping
+  // and destroying the client all wait for it. On the ESPHome loop that wait
+  // outlasts the 5 s task watchdog, which then reboots the device.
+  struct PublishItem {
+    std::string topic;
+    std::string payload;
+  };
+  QueueHandle_t publish_queue_{nullptr};
+  TaskHandle_t publish_task_handle_{nullptr};
+  uint32_t publish_task_attempt_{0};
   esp_mqtt_client_handle_t esp_mqtt_client_{nullptr};
+  uint32_t connect_begin_{0};
+  /// Set by loop() when the broker the client was connected to is gone.
+  std::atomic<bool> publish_client_reset_{false};
   std::vector<MosquittoMessageTrigger *> message_triggers_;
   std::vector<DeviceLivenessTrigger *> liveness_triggers_;
   std::vector<IdMapping> id_mappings_;

@@ -7,6 +7,7 @@
 #include <cstring>
 #include <strings.h>
 
+#include <esp_heap_caps.h>
 #include <lwip/inet.h>
 #include <lwip/sockets.h>
 #include <mbedtls/ssl.h>
@@ -219,10 +220,13 @@ void MarstackHttps::serve_connection_(int fd, const std::string &peer) {
 
   const int handshake = esp_tls_server_session_create(&cfg, fd, tls);
   if (handshake != 0) {
-    // The most likely cause is a TLS version or cipher suite the battery wants
-    // and this build of mbedTLS does not offer.
-    ESP_LOGW(TAG, "TLS handshake with %s failed: %d (-0x%04X)", peer.c_str(), handshake,
-             handshake < 0 ? -handshake : handshake);
+    // Either a TLS version or cipher suite the battery wants and this build of
+    // mbedTLS does not offer, or (logged by esp-tls as mbedtls_ssl_setup
+    // failing) too little internal RAM left for the connection's buffers.
+    ESP_LOGW(TAG, "TLS handshake with %s failed: %d (-0x%04X); internal heap %u bytes free, largest block %u",
+             peer.c_str(), handshake, handshake < 0 ? -handshake : handshake,
+             (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     esp_tls_server_session_delete(tls);
     ::close(fd);
     return;
