@@ -46,26 +46,46 @@ static MosquittoBroker *global_broker = nullptr;
 static std::atomic<TaskHandle_t> broker_task{nullptr};
 
 // Embedded self-signed certificate and key for TLS
-// CN=mosquitto-broker, valid from 2026-01-21 to 2032-01-20
+// CN=mosquitto-broker, valid from 2026-01-21, never expires (9999-12-31 23:59:59,
+// see RFC 5280, 4.1.2.5)
+//
+// The battery's WiFi module accepts an untrusted or expired certificate, but
+// not one for another host name. Venus control firmware v150 and later has it
+// check the name (AT+QSSLCFG="sni",0,1), so the AWS IoT endpoints the batteries
+// connect to, <id>-ats.iot.<region>.amazonaws.com, have to be among the subject
+// alternative names. A wildcard covers a single label, hence one per region.
 static const char server_cert_pem[] =
     "-----BEGIN CERTIFICATE-----\n"
-    "MIIDFzCCAf+gAwIBAgIUFwanTLrmHWXEKA6hwCvGbI/SpBQwDQYJKoZIhvcNAQEL\n"
-    "BQAwGzEZMBcGA1UEAwwQbW9zcXVpdHRvLWJyb2tlcjAeFw0yNjAxMjEyMDQ0NDha\n"
-    "Fw0zMjAxMjAyMDQ0NDhaMBsxGTAXBgNVBAMMEG1vc3F1aXR0by1icm9rZXIwggEi\n"
-    "MA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCVklzGn8kzKuXkBhkCxSJWfhxt\n"
-    "OBbKsNV/+R9GS6RyZLFVZI0d+fqNulJG2yMGLWuMBvRDwTZ5iknb8Ij5fqOKHYWg\n"
-    "9PvPv5a28zIWx+mJHNh/HrcWSTTbr2X2iRdnuRiVoLxXLAxfvhoh3T/NGr5JkM0b\n"
-    "CEP8xUimbANo+jmzvOrdF26Z6s4z8l+PcaLp43dsS9wdEVnrX52WS1RfIUUcagNl\n"
-    "4VP7VNao2PBaATJQByrIq0178CIepEU0QAThT+drTP4jUIk2Ru5JhlgQpqasSpSG\n"
-    "ltD6UxAKxA1U5qrOgd5bY69Ta+30EvC1B5dc0fIqSs5QfKjWx6n6Mi15oPXtAgMB\n"
-    "AAGjUzBRMB0GA1UdDgQWBBTotx1lsYm9ePPayNUIqEdnOxWcyDAfBgNVHSMEGDAW\n"
-    "gBTotx1lsYm9ePPayNUIqEdnOxWcyDAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3\n"
-    "DQEBCwUAA4IBAQBI7e8HPS0dh0B6hvdnJ6Fx9urTnqwq1ifrjytZGsHTCItYeh60\n"
-    "NLsmMb38cXYlI7wHxmI+3mWIGEGJ6TVrv1XtzejvIhH8Jd/lKTs501LNty2Kkkm+\n"
-    "q/wkunHl9dhz6D14V4a368Fea/WmOFy3mSnDWOrcBt3NDiNVkJ0W9BlJSFcQj+Na\n"
-    "5H+cQSUquKnRkWrgPh71YAWnwrNfSVGEuQ0usjYbhRyb33oh2dknhZdg37VIIAcf\n"
-    "tvLizQxg3GtAo8LGlGvxs1SXnAUxlqAEr6oR5MWJteSLgEyNeDtHplHnpLly25T7\n"
-    "w1g0I+/fdB9qlOX2Io2CY2FLXC6yMOcXGeOi\n"
+    "MIIFbTCCBFWgAwIBAgIUF0OFiywqrza1+dxiAlYU+jTlwFcwDQYJKoZIhvcNAQEL\n"
+    "BQAwGzEZMBcGA1UEAwwQbW9zcXVpdHRvLWJyb2tlcjAgFw0yNjAxMjEwMDAwMDBa\n"
+    "GA85OTk5MTIzMTIzNTk1OVowGzEZMBcGA1UEAwwQbW9zcXVpdHRvLWJyb2tlcjCC\n"
+    "ASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAJWSXMafyTMq5eQGGQLFIlZ+\n"
+    "HG04Fsqw1X/5H0ZLpHJksVVkjR35+o26UkbbIwYta4wG9EPBNnmKSdvwiPl+o4od\n"
+    "haD0+8+/lrbzMhbH6Ykc2H8etxZJNNuvZfaJF2e5GJWgvFcsDF++GiHdP80avkmQ\n"
+    "zRsIQ/zFSKZsA2j6ObO86t0XbpnqzjPyX49xounjd2xL3B0RWetfnZZLVF8hRRxq\n"
+    "A2XhU/tU1qjY8FoBMlAHKsirTXvwIh6kRTRABOFP52tM/iNQiTZG7kmGWBCmpqxK\n"
+    "lIaW0PpTEArEDVTmqs6B3ltjr1Nr7fQS8LUHl1zR8ipKzlB8qNbHqfoyLXmg9e0C\n"
+    "AwEAAaOCAqUwggKhMIICjAYDVR0RBIICgzCCAn+CEG1vc3F1aXR0by1icm9rZXKC\n"
+    "ICouaW90LmV1LWNlbnRyYWwtMS5hbWF6b25hd3MuY29tgh4qLmlvdC5ldS1ub3J0\n"
+    "aC0xLmFtYXpvbmF3cy5jb22CHSouaW90LmV1LXdlc3QtMS5hbWF6b25hd3MuY29t\n"
+    "gh0qLmlvdC5ldS13ZXN0LTIuYW1hem9uYXdzLmNvbYIdKi5pb3QuZXUtd2VzdC0z\n"
+    "LmFtYXpvbmF3cy5jb22CHSouaW90LnVzLWVhc3QtMS5hbWF6b25hd3MuY29tgh0q\n"
+    "LmlvdC51cy1lYXN0LTIuYW1hem9uYXdzLmNvbYIdKi5pb3QudXMtd2VzdC0xLmFt\n"
+    "YXpvbmF3cy5jb22CHSouaW90LnVzLXdlc3QtMi5hbWF6b25hd3MuY29tgiAqLmlv\n"
+    "dC5jYS1jZW50cmFsLTEuYW1hem9uYXdzLmNvbYIdKi5pb3Quc2EtZWFzdC0xLmFt\n"
+    "YXpvbmF3cy5jb22CHSouaW90LmFwLWVhc3QtMS5hbWF6b25hd3MuY29tgiIqLmlv\n"
+    "dC5hcC1ub3J0aGVhc3QtMS5hbWF6b25hd3MuY29tgiIqLmlvdC5hcC1ub3J0aGVh\n"
+    "c3QtMi5hbWF6b25hd3MuY29tgh4qLmlvdC5hcC1zb3V0aC0xLmFtYXpvbmF3cy5j\n"
+    "b22CIiouaW90LmFwLXNvdXRoZWFzdC0xLmFtYXpvbmF3cy5jb22CIiouaW90LmFw\n"
+    "LXNvdXRoZWFzdC0yLmFtYXpvbmF3cy5jb22CICouaW90Lm1lLWNlbnRyYWwtMS5h\n"
+    "bWF6b25hd3MuY29tgh4qLmlvdC5tZS1zb3V0aC0xLmFtYXpvbmF3cy5jb20wDwYD\n"
+    "VR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEAhYO0r7QnDkyGXGFHIbHp\n"
+    "7NIXqg/edkyn+4XwSEgiyvVXcRtYQiK6SNL3Z6YfK1lxqpdTvbJ5g3UNXVgGYMeK\n"
+    "9pwsPd0/L/l2WOe38H9GW4QDYqlQyZk8mSdSyd0xMM0aG0Wn7tm0N7eNL5YDdkC+\n"
+    "GhCzviRFxR6lkk0pZEJVsN0605YJR+/XZ1IuyDd2w1zjx7aHRmyX7hJpMoHMUwA1\n"
+    "oqXwFMKwrEiH/fOiA2t2+PxdZfXqfZHeo7bMTgsebc34MFSm4aQFRIsgCuREwBHb\n"
+    "aNj89WO0LMAuwAFe0onGaiRApRdfOSaRhm6PP+dHr+GAlmwSJcQmdo8Nx8F7YPYt\n"
+    "lA==\n"
     "-----END CERTIFICATE-----\n";
 
 static const char server_key_pem[] =

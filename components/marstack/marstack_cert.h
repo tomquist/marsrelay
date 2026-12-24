@@ -13,9 +13,9 @@ namespace marstack {
 // The battery does not check it. The firmware initializes this TLS path with
 // mbedTLS authmode 0 and presents no client certificate of its own, so any
 // certificate is accepted — which is what makes serving the upload endpoint
-// possible at all. (The battery's *MQTT* path is the opposite: it verifies the
-// broker against a CA in flash, which is why `mosquitto_broker` needs the
-// battery pointed at it rather than intercepted.)
+// possible at all. (The battery's *MQTT* path is stricter: it ignores an
+// untrusted CA too, but newer firmware checks the host name, see the
+// certificate in `mosquitto_broker`.)
 //
 // The key is therefore public on purpose, exactly like the one
 // `mosquitto_broker` embeds: it protects nothing, and generating one on the
