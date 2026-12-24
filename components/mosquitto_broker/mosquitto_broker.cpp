@@ -46,26 +46,44 @@ static MosquittoBroker *global_broker = nullptr;
 static std::atomic<TaskHandle_t> broker_task{nullptr};
 
 // Embedded self-signed certificate and key for TLS
-// CN=mosquitto-broker, valid from 2026-01-21 to 2032-01-20
+// CN=mosquitto-broker, valid from 2026-01-21 to 2046-01-16
+//
+// The battery's WiFi module accepts an untrusted or expired certificate, but
+// not one for another host name. Venus control firmware v150 and later has it
+// check the name (AT+QSSLCFG="sni",0,1), so the AWS IoT endpoints the batteries
+// connect to, <id>-ats.iot.<region>.amazonaws.com, have to be among the subject
+// alternative names. A wildcard covers a single label, hence one per region.
 static const char server_cert_pem[] =
     "-----BEGIN CERTIFICATE-----\n"
-    "MIIDFzCCAf+gAwIBAgIUFwanTLrmHWXEKA6hwCvGbI/SpBQwDQYJKoZIhvcNAQEL\n"
-    "BQAwGzEZMBcGA1UEAwwQbW9zcXVpdHRvLWJyb2tlcjAeFw0yNjAxMjEyMDQ0NDha\n"
-    "Fw0zMjAxMjAyMDQ0NDhaMBsxGTAXBgNVBAMMEG1vc3F1aXR0by1icm9rZXIwggEi\n"
+    "MIIFazCCBFOgAwIBAgIUIV3D089sSRsNhdEurub7Nfe2S4UwDQYJKoZIhvcNAQEL\n"
+    "BQAwGzEZMBcGA1UEAwwQbW9zcXVpdHRvLWJyb2tlcjAeFw0yNjAxMjEwMDAwMDBa\n"
+    "Fw00NjAxMTYwMDAwMDBaMBsxGTAXBgNVBAMMEG1vc3F1aXR0by1icm9rZXIwggEi\n"
     "MA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCVklzGn8kzKuXkBhkCxSJWfhxt\n"
     "OBbKsNV/+R9GS6RyZLFVZI0d+fqNulJG2yMGLWuMBvRDwTZ5iknb8Ij5fqOKHYWg\n"
     "9PvPv5a28zIWx+mJHNh/HrcWSTTbr2X2iRdnuRiVoLxXLAxfvhoh3T/NGr5JkM0b\n"
     "CEP8xUimbANo+jmzvOrdF26Z6s4z8l+PcaLp43dsS9wdEVnrX52WS1RfIUUcagNl\n"
     "4VP7VNao2PBaATJQByrIq0178CIepEU0QAThT+drTP4jUIk2Ru5JhlgQpqasSpSG\n"
     "ltD6UxAKxA1U5qrOgd5bY69Ta+30EvC1B5dc0fIqSs5QfKjWx6n6Mi15oPXtAgMB\n"
-    "AAGjUzBRMB0GA1UdDgQWBBTotx1lsYm9ePPayNUIqEdnOxWcyDAfBgNVHSMEGDAW\n"
-    "gBTotx1lsYm9ePPayNUIqEdnOxWcyDAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3\n"
-    "DQEBCwUAA4IBAQBI7e8HPS0dh0B6hvdnJ6Fx9urTnqwq1ifrjytZGsHTCItYeh60\n"
-    "NLsmMb38cXYlI7wHxmI+3mWIGEGJ6TVrv1XtzejvIhH8Jd/lKTs501LNty2Kkkm+\n"
-    "q/wkunHl9dhz6D14V4a368Fea/WmOFy3mSnDWOrcBt3NDiNVkJ0W9BlJSFcQj+Na\n"
-    "5H+cQSUquKnRkWrgPh71YAWnwrNfSVGEuQ0usjYbhRyb33oh2dknhZdg37VIIAcf\n"
-    "tvLizQxg3GtAo8LGlGvxs1SXnAUxlqAEr6oR5MWJteSLgEyNeDtHplHnpLly25T7\n"
-    "w1g0I+/fdB9qlOX2Io2CY2FLXC6yMOcXGeOi\n"
+    "AAGjggKlMIICoTCCAowGA1UdEQSCAoMwggJ/ghBtb3NxdWl0dG8tYnJva2VygiAq\n"
+    "LmlvdC5ldS1jZW50cmFsLTEuYW1hem9uYXdzLmNvbYIeKi5pb3QuZXUtbm9ydGgt\n"
+    "MS5hbWF6b25hd3MuY29tgh0qLmlvdC5ldS13ZXN0LTEuYW1hem9uYXdzLmNvbYId\n"
+    "Ki5pb3QuZXUtd2VzdC0yLmFtYXpvbmF3cy5jb22CHSouaW90LmV1LXdlc3QtMy5h\n"
+    "bWF6b25hd3MuY29tgh0qLmlvdC51cy1lYXN0LTEuYW1hem9uYXdzLmNvbYIdKi5p\n"
+    "b3QudXMtZWFzdC0yLmFtYXpvbmF3cy5jb22CHSouaW90LnVzLXdlc3QtMS5hbWF6\n"
+    "b25hd3MuY29tgh0qLmlvdC51cy13ZXN0LTIuYW1hem9uYXdzLmNvbYIgKi5pb3Qu\n"
+    "Y2EtY2VudHJhbC0xLmFtYXpvbmF3cy5jb22CHSouaW90LnNhLWVhc3QtMS5hbWF6\n"
+    "b25hd3MuY29tgh0qLmlvdC5hcC1lYXN0LTEuYW1hem9uYXdzLmNvbYIiKi5pb3Qu\n"
+    "YXAtbm9ydGhlYXN0LTEuYW1hem9uYXdzLmNvbYIiKi5pb3QuYXAtbm9ydGhlYXN0\n"
+    "LTIuYW1hem9uYXdzLmNvbYIeKi5pb3QuYXAtc291dGgtMS5hbWF6b25hd3MuY29t\n"
+    "giIqLmlvdC5hcC1zb3V0aGVhc3QtMS5hbWF6b25hd3MuY29tgiIqLmlvdC5hcC1z\n"
+    "b3V0aGVhc3QtMi5hbWF6b25hd3MuY29tgiAqLmlvdC5tZS1jZW50cmFsLTEuYW1h\n"
+    "em9uYXdzLmNvbYIeKi5pb3QubWUtc291dGgtMS5hbWF6b25hd3MuY29tMA8GA1Ud\n"
+    "EwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAF8dkCWLR336Ats7zkoeKF1S\n"
+    "HkPDDXByhtp3Iyyo0Pzbq1LuttBI0VPjVc7Y+mr6FMQC9MyA/Mcg7K8KMQP+sw6/\n"
+    "xcOFI7PdHP+zVyj9qZyRvni6SHLpo9AQG3v8er/sSCBWpwTzAncQw2n/IdFA8+5E\n"
+    "e/L6RL6uKxT8rhWiAGyhq48GqA2kx1dLfnfFMFfIvPjrAAGiT3Y++tULYO4wmFEL\n"
+    "JxaM/w5vaAxvdpye1xf07YrIhBA8ksq6dtX9xKYdsdR8tTftwP1rHLcQ6ghUaBTs\n"
+    "T7Yx20NukmvEBohhOkUDhk+02Rmh9OXzxc8wgIGd/29XX9f63+8ViI0VTtusmkM=\n"
     "-----END CERTIFICATE-----\n";
 
 static const char server_key_pem[] =
